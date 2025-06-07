@@ -92,7 +92,7 @@ on:
         description: 'Customization JSON'
         required: true
         type: string
-        default: '{"lanip":"10.10.10.10","signaccount":"admin","signpassword":"admin","wifi2gssid":"MT7603E","wifi2gpsk":"1234567890","MT7615E":"Padavan-5G","wifi5gpsk":"1234567890"}'
+        default: '{"lanip":"10.10.10.10","signaccount":"admin","signpassword":"admin","wifi2gssid":"MT7603E","wifi2gpsk":"1234567890","wifi5gssid":"MT7615E","wifi5gpsk":"1234567890"}'
       nanoversion:
         description: "Build Nano Version"
         type: boolean
