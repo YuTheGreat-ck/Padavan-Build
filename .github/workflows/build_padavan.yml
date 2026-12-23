@@ -78,16 +78,17 @@ on:
       cpufreq:
         description: "Enable CPU Overclocking"
         type: boolean
-        default: false
+        default: true
       mt7621_oc:
         description: "1000Mhz=0x312 1100Mhz=0x362 1120Mhz=0x372 1200Mhz=0x3B2"
         type: choice
         options: [ '0x312', '0x362', '0x372', '0x3B2' ]
+        default: '0x312'
       plugins:
-        description: 'Plugin JSON, e.g. {"adbyby":"n","ss":"n","xray":"n"}'
+        description: 'Plugin JSON, e.g. {"adbyby":"y","shadowsocks":"n","xray":"n"}'
         required: true
         type: string
-        default: '{"adbyby":"n","shadowsocks":"n","v2ray":"n","xray":"n","trojan":"n","ssobfs":"n","smartdns":"n","vlmcsd":"n","ttyd":"n","iperf3":"n"}'
+        default: '{"adbyby":"y","shadowsocks":"n","v2ray":"n","xray":"n","trojan":"n","ssobfs":"n","smartdns":"n","vlmcsd":"n","ttyd":"n","iperf3":"n","msd_lite":"n","eap_peap":"n"}'
       customization:
         description: 'Customization JSON'
         required: true
@@ -110,6 +111,10 @@ on:
         type: boolean
         default: true
 
+concurrency:
+  group: padavan-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   FIRMWARE_AUTHOR: TurBoTse
   TOOLCHAIN: ${{ inputs.toolchain }}
@@ -125,25 +130,15 @@ jobs:
       actions: write
 
     steps:
-      - uses: actions/checkout@main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: current
           fetch-depth: 1
-      - uses: actions/checkout@main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: TurBoTse/padavan
           ref: main
           fetch-depth: 1
-
-      - uses: hendrikmuhs/ccache-action@main
-        with:
-          key: ${{ inputs.target }}-${{ inputs.toolchain }}
-
-      - uses: actions/setup-go@main
-        with:
-          go-version: '1.24.x'
-          check-latest: true
-          cache: false
 
       - name: Install Build Dependencies
         run: |
@@ -151,47 +146,150 @@ jobs:
           sudo apt-get install -y \
             bison flex gperf help2man libtool-bin texinfo python3-docutils autopoint gettext ccache \
             autoconf automake liblzma-dev libltdl-dev liblzo2-dev jq
-          echo "BUILD_DATE=$(TZ='Asia/Shanghai' date +%Y%m%d)" >> $GITHUB_ENV
+          echo "BUILD_DATE=$(TZ='Asia/Shanghai' date +%Y%m%d)" >> "$GITHUB_ENV"
 
-      - name: Validate Input JSON
+      - name: Validate Inputs
+        env:
+          TARGET: ${{ inputs.target }}
+          PLUGINS: ${{ inputs.plugins }}
+          CUSTOMIZATION: ${{ inputs.customization }}
+          NANOVERSION: ${{ inputs.nanoversion }}
         run: |
-          jq empty <<< '${{ inputs.plugins }}' || { echo "❌ Invalid plugins JSON"; exit 1; }
-          jq empty <<< '${{ inputs.customization }}' || { echo "❌ Invalid customization JSON"; exit 1; }
+          set -o pipefail
+          fail=0
+          error() { echo "::error::$*"; fail=1; }
+
+          if ! jq -e 'type == "object"' <<< "$PLUGINS" > /dev/null 2>&1; then
+            error "plugins is not a valid JSON object"
+          fi
+          if ! jq -e 'type == "object"' <<< "$CUSTOMIZATION" > /dev/null 2>&1; then
+            error "customization is not a valid JSON object"
+          fi
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+
+          if [ ! -f "$CONFIGFILE" ]; then
+            error "target '$TARGET' has no config template ($CONFIGFILE)"
+            exit 1
+          fi
+
+          while IFS=$'\t' read -r key value; do
+            if [[ ! $key =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+              error "plugin key '$key' is not a valid identifier"
+              continue
+            fi
+            if [[ $value != y && $value != n ]]; then
+              error "plugin '$key' must be \"y\" or \"n\", got '$value'"
+              continue
+            fi
+            if ! grep -qi "^CONFIG_FIRMWARE_INCLUDE_${key}=" "$CONFIGFILE"; then
+              error "plugin '$key' does not exist for $TARGET (no CONFIG_FIRMWARE_INCLUDE_${key^^} in $CONFIGFILE)"
+            fi
+          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<< "$PLUGINS")
+
+          while IFS=$'\t' read -r key value; do
+            if [[ ! $key =~ ^[A-Za-z][A-Za-z0-9_]*$ ]]; then
+              error "customization key '$key' is not a valid identifier"
+            fi
+          done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<< "$CUSTOMIZATION")
+
+          while read -r key; do
+            error "customization '$key' contains a character that breaks the sed based patching: double quote, slash, ampersand, dollar, backtick or backslash"
+          done < <(jq -r 'to_entries[] | select(.value | tostring | test("[\"/&$`\\\\]")) | .key' <<< "$CUSTOMIZATION")
+
+          lanip=$(jq -r '.lanip // empty' <<< "$CUSTOMIZATION")
+          if [ -n "$lanip" ] && [[ ! $lanip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+            error "lanip '$lanip' is not an IPv4 address"
+          fi
+
+          if [ "$NANOVERSION" = "true" ] && [ "$(jq -r '.adbyby // empty' <<< "$PLUGINS")" = "y" ]; then
+            echo "::warning::nanoversion=true forces every plugin off, so adbyby will not be built in"
+          fi
+
+          if jq -e '[.xray, .v2ray, .singbox, .naiveproxy] | any(. == "y")' <<< "$PLUGINS" > /dev/null; then
+            echo "NEED_GO=1" >> "$GITHUB_ENV"
+          else
+            echo "NEED_GO=0" >> "$GITHUB_ENV"
+          fi
+
+          exit "$fail"
+
+      - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
+        with:
+          key: ${{ inputs.target }}-${{ inputs.toolchain }}
+          max-size: 2G
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: env.NEED_GO == '1'
+        with:
+          go-version: '1.24.x'
+          check-latest: true
+          cache: false
 
       - name: Export Customization & Plugin Flags
+        env:
+          CUSTOMIZATION: ${{ inputs.customization }}
+          PLUGINS: ${{ inputs.plugins }}
+          NANOVERSION: ${{ inputs.nanoversion }}
         run: |
           export_json() {
-            local JSON=$1
-            local PREFIX=$2
-            echo "$JSON" | jq -r 'to_entries[] | "\(.key)=\(.value)"' | while IFS='=' read -r k v; do
-              echo "${PREFIX}${k^^}=$v" >> $GITHUB_ENV
+            jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$1" |
+            while IFS='=' read -r k v; do
+              printf '%s%s=%s\n' "$2" "${k^^}" "$v" >> "$GITHUB_ENV"
             done
           }
 
-          export_json '${{ inputs.customization }}' ""
-          if [ "${{ inputs.nanoversion }}" = "true" ]; then
-            echo "⚠️ Nano version — all plugins disabled."
-            echo '${{ inputs.plugins }}' | jq 'with_entries(.value="n")' > plugins_fixed.json
+          export_json "$CUSTOMIZATION" ""
+          if [ "$NANOVERSION" = "true" ]; then
+            echo "::warning::Nano version - all plugins disabled."
+            jq 'with_entries(.value="n")' <<< "$PLUGINS" > plugins_fixed.json
           else
-            echo '${{ inputs.plugins }}' > plugins_fixed.json
+            jq . <<< "$PLUGINS" > plugins_fixed.json
           fi
           export_json "$(cat plugins_fixed.json)" "PLUGIN_"
 
       - name: Apply Configurations
+        env:
+          CPUFREQ: ${{ inputs.cpufreq }}
+          MT7621_OC: ${{ inputs.mt7621_oc }}
         run: |
-          chmod +x trunk/custom/scripts/*.sh || true
-          bash trunk/custom/scripts/setip.sh "$LANIP" trunk/user/shared/src/defaults.h trunk/user/www/dict/CN.dict
-          bash trunk/custom/scripts/setaccount.sh "$SIGNACCOUNT" "$SIGNPASSWORD" trunk/user/shared/src/defaults.h
-          bash trunk/custom/scripts/setwifi.sh "$WIFI2GSSID" "$WIFI2GPSK" "$WIFI5GSSID" "$WIFI5GPSK" trunk/user/shared/src/defaults.h
+          set -o pipefail
+          chmod +x trunk/custom/scripts/*.sh
 
-          for key in $(env | grep '^PLUGIN_' | cut -d= -f1); do
-            echo "CONFIG_FIRMWARE_INCLUDE_${key#PLUGIN_}=${!key}" >> "$CONFIGFILE"
+          if [ -n "${LANIP:-}" ]; then
+            bash trunk/custom/scripts/setip.sh "$LANIP" trunk/user/shared/src/defaults.h trunk/user/www/dict/CN.dict
+            grep -Fq "\"$LANIP\"" trunk/user/shared/src/defaults.h \
+              || { echo "::error::lanip $LANIP was not applied to defaults.h"; exit 1; }
+          fi
+
+          bash trunk/custom/scripts/setaccount.sh "${SIGNACCOUNT:-}" "${SIGNPASSWORD:-}" trunk/user/shared/src/defaults.h
+          bash trunk/custom/scripts/setwifi.sh "${WIFI2GSSID:-}" "${WIFI2GPSK:-}" "${WIFI5GSSID:-}" "${WIFI5GPSK:-}" trunk/user/shared/src/defaults.h
+
+          for want in "${SIGNACCOUNT:-}" "${WIFI2GSSID:-}" "${WIFI5GSSID:-}"; do
+            if [ -n "$want" ] && ! grep -Fq "\"$want\"" trunk/user/shared/src/defaults.h; then
+              echo "::error::$want was not applied to defaults.h"
+              exit 1
+            fi
           done
 
-          if [ "${{ inputs.cpufreq }}" = "true" ]; then
-            echo "CONFIG_FIRMWARE_INCLUDE_OC=y" >> "$CONFIGFILE"
-            echo "CONFIG_FIRMWARE_MT7621_OC=${{ inputs.mt7621_oc }}" >> "$CONFIGFILE"
+          set_config() {
+            sed -i "/^$1=/d" "$CONFIGFILE"
+            printf '%s=%s\n' "$1" "$2" >> "$CONFIGFILE"
+          }
+
+          for key in $(env | grep '^PLUGIN_' | cut -d= -f1); do
+            set_config "CONFIG_FIRMWARE_INCLUDE_${key#PLUGIN_}" "${!key}"
+          done
+
+          if [ "$CPUFREQ" = "true" ]; then
+            set_config CONFIG_FIRMWARE_INCLUDE_OC y
+            # configure adds the surrounding quotes itself, so the value must stay bare here
+            set_config CONFIG_FIRMWARE_MT7621_OC "$MT7621_OC"
           fi
+
+          echo "--- effective template diff ---"
+          git --no-pager diff -- "$CONFIGFILE"
 
       - name: Apply Nano Optimization
         if: ${{ inputs.nanoversion }}
@@ -199,12 +297,12 @@ jobs:
           for fs in ANTFS FAT EXFAT EXT2 EXT3 EXT4 XFS FUSE SWAP; do
             sed -i "s/CONFIG_FIRMWARE_ENABLE_${fs}=y/CONFIG_FIRMWARE_ENABLE_${fs}=n/" "$CONFIGFILE"
           done
-          modules=(UVC HID SERIAL AUDIO XFRM QOS IMQ IFB NFSD NFSC CIFS NTFS_3G LPRD U2EC TCPDUMP HDPARM PARTED 
-            SMBD WINS SMBD_SYSLOG FTPD RPL2TP EAP_PEAP HTTPS SFTP DROPBEAR DROPBEAR_FAST_CODE OPENSSH OPENVPN SSWAN 
-            OPENSSL_EC OPENSSL_EXE XUPNPD MINIDLNA FIREFLY FFMPEG_NEW TRANSMISSION TRANSMISSION_WEB_CONTROL ARIA 
-            ARIA_WEB_CONTROL CURL SCUTCLIENT GDUT_DRCOM DOGCOM MINIEAP NJIT_CLIENT SOFTETHERVPN_SERVER SOFTETHERVPN_CLIENT 
-            SOFTETHERVPN_CMD VLMCSD TTYD MSD_LITE LRZSZ HTOP NANO IPERF3 DUMP1090 RTL_SDR MTR SOCAT SRELAY MENTOHUST 
-            FRPC FRPS REDSOCKS SHADOWSOCKS XRAY V2RAY TROJAN SSOBFS SINGBOX NAIVEPROXY ADBYBY DNSFORWARDER SMARTDNS 
+          modules=(UVC HID SERIAL AUDIO XFRM QOS IMQ IFB NFSD NFSC CIFS NTFS_3G LPRD U2EC TCPDUMP HDPARM PARTED
+            SMBD WINS SMBD_SYSLOG FTPD RPL2TP EAP_PEAP HTTPS SFTP DROPBEAR DROPBEAR_FAST_CODE OPENSSH OPENVPN SSWAN
+            OPENSSL_EC OPENSSL_EXE XUPNPD MINIDLNA FIREFLY FFMPEG_NEW TRANSMISSION TRANSMISSION_WEB_CONTROL ARIA
+            ARIA_WEB_CONTROL CURL SCUTCLIENT GDUT_DRCOM DOGCOM MINIEAP NJIT_CLIENT SOFTETHERVPN_SERVER SOFTETHERVPN_CLIENT
+            SOFTETHERVPN_CMD VLMCSD TTYD MSD_LITE LRZSZ HTOP NANO IPERF3 DUMP1090 RTL_SDR MTR SOCAT SRELAY MENTOHUST
+            FRPC FRPS REDSOCKS SHADOWSOCKS XRAY V2RAY TROJAN SSOBFS SINGBOX NAIVEPROXY ADBYBY DNSFORWARDER SMARTDNS
             ADGUARDHOME ZEROTIER ALIDDNS DDNSTO ALDRIVER SQM WIREGUARD )
           for m in "${modules[@]}"; do
             sed -i "s/CONFIG_FIRMWARE_INCLUDE_${m}=y/CONFIG_FIRMWARE_INCLUDE_${m}=n/" "$CONFIGFILE"
@@ -226,16 +324,30 @@ jobs:
             i=$((i+1))
           done
 
-      - uses: actions/upload-artifact@main
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ inputs.target }}-${{ inputs.toolchain }}-${{ env.BUILD_DATE }}
           path: trunk/output/*.trx
+          if-no-files-found: error
 
-      - uses: softprops/action-gh-release@master
+      - name: Upload Build Logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-logs-${{ inputs.target }}-${{ inputs.toolchain }}-${{ env.BUILD_DATE }}
+          path: |
+            trunk/images/*.log
+            trunk/.config
+          if-no-files-found: warn
+
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         if: ${{ inputs.release }}
         with:
           tag_name: ${{ env.BUILD_DATE }}
           name: ${{ env.BUILD_DATE }}
+          overwrite_files: true
+          make_latest: true
+          fail_on_unmatched_files: true
           body: |
             Build Summary:
             - Date: ${{ env.BUILD_DATE }}
@@ -247,8 +359,8 @@ jobs:
             - Custom: ${{ inputs.customization }}
           files: trunk/output/*.trx
 
-      - uses: dev-drprasad/delete-older-releases@master
-        if: ${{ inputs.oldreleases }}
+      - uses: dev-drprasad/delete-older-releases@dfbe6be2a006e9475dfcbe5b8d201f1824c2a9fe # v0.3.4
+        if: ${{ inputs.oldreleases && success() }}
         with:
           keep_latest: 1
           keep_min_download_counts: 1
@@ -256,8 +368,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: Mattraks/delete-workflow-runs@main
-        if: ${{ inputs.oldworkflow }}
+      - uses: Mattraks/delete-workflow-runs@93cc6b310f2e1f16ade2cf51be59f08a95475721 # v2.1.1
+        if: ${{ inputs.oldworkflow && success() }}
         with:
           retain_days: 0
-          keep_minimum_runs: 1
+          keep_minimum_runs: 3
