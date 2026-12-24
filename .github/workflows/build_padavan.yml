@@ -82,18 +82,22 @@ on:
       mt7621_oc:
         description: "1000Mhz=0x312 1100Mhz=0x362 1120Mhz=0x372 1200Mhz=0x3B2"
         type: choice
-        options: [ '0x312', '0x362', '0x372', '0x3B2' ]
-        default: '0x312'
+        options: [ '0x3B2', '0x372', '0x362', '0x312' ]
+        default: '0x3B2'
       plugins:
         description: 'Plugin JSON, e.g. {"adbyby":"y","shadowsocks":"n","xray":"n"}'
         required: true
         type: string
-        default: '{"adbyby":"y","shadowsocks":"n","v2ray":"n","xray":"n","trojan":"n","ssobfs":"n","smartdns":"n","vlmcsd":"n","ttyd":"n","iperf3":"n","msd_lite":"n","eap_peap":"n"}'
+        default: '{"adbyby":"n","shadowsocks":"n","v2ray":"n","xray":"n","trojan":"n","ssobfs":"n","smartdns":"y","vlmcsd":"n","ttyd":"n","iperf3":"n","msd_lite":"n","eap_peap":"n","ipset":"n","ipv6":"y","wireguard":"n","zerotier":"n","aria":"n","aria_web_control":"n","transmission":"n","smbd":"n","minidlna":"n","frpc":"n","frps":"n","mentohust":"n","minieap":"n","redsocks":"n","sqm":"n","aliddns":"n","ddnsto":"n","aldriver":"n","adguardhome":"n","naiveproxy":"n","openvpn":"n","xupnpd":"n","firefly":"n","dump1090":"n","rtl_sdr":"n","mtr":"n","socat":"n","htop":"n","nano":"n"}'
       customization:
         description: 'Customization JSON'
         required: true
         type: string
-        default: '{"lanip":"10.10.10.10","signaccount":"admin","signpassword":"admin","wifi2gssid":"MT7603E","wifi2gpsk":"1234567890","wifi5gssid":"MT7615E","wifi5gpsk":"1234567890"}'
+        default: '{"lanip":"10.10.10.10","signaccount":"admin","signpassword":"admin","wifi2gssid":"MT7603E","wifi2gpsk":"123456789","wifi5gssid":"MT7615E","wifi5gpsk":"123456789"}'
+      smartdns_adblock:
+        description: "Start SmartDNS with ad blocking already on (anti-AD list)"
+        type: boolean
+        default: false
       nanoversion:
         description: "Build Nano Version"
         type: boolean
@@ -140,12 +144,19 @@ jobs:
           ref: main
           fetch-depth: 1
 
+      - name: Drop Go-only plugin sources
+        # xray, v2ray, sing-box and AdGuardHome are the only packages that compile Go code.
+        # This workflow does not install a Go toolchain, so their sources are removed here.
+        # naiveproxy is Go upstream but is downloaded as a prebuilt binary, so it stays.
+        run: rm -rf trunk/user/xray trunk/user/v2ray trunk/user/sing-box trunk/user/adguardhome
+
       - name: Install Build Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             bison flex gperf help2man libtool-bin texinfo python3-docutils autopoint gettext ccache \
-            autoconf automake liblzma-dev libltdl-dev liblzo2-dev jq
+            autoconf automake liblzma-dev libltdl-dev liblzo2-dev jq \
+            bc zlib1g-dev liblz4-dev libzstd-dev
           echo "BUILD_DATE=$(TZ='Asia/Shanghai' date +%Y%m%d)" >> "$GITHUB_ENV"
 
       - name: Validate Inputs
@@ -183,8 +194,8 @@ jobs:
               error "plugin '$key' must be \"y\" or \"n\", got '$value'"
               continue
             fi
-            if ! grep -qi "^CONFIG_FIRMWARE_INCLUDE_${key}=" "$CONFIGFILE"; then
-              error "plugin '$key' does not exist for $TARGET (no CONFIG_FIRMWARE_INCLUDE_${key^^} in $CONFIGFILE)"
+            if ! grep -qi "^CONFIG_FIRMWARE_\(INCLUDE\|ENABLE\)_${key}=" "$CONFIGFILE"; then
+              error "plugin '$key' does not exist for $TARGET (no CONFIG_FIRMWARE_INCLUDE_${key^^} or CONFIG_FIRMWARE_ENABLE_${key^^} in $CONFIGFILE)"
             fi
           done < <(jq -r 'to_entries[] | "\(.key)\t\(.value)"' <<< "$PLUGINS")
 
@@ -207,11 +218,10 @@ jobs:
             echo "::warning::nanoversion=true forces every plugin off, so adbyby will not be built in"
           fi
 
-          if jq -e '[.xray, .v2ray, .singbox, .naiveproxy] | any(. == "y")' <<< "$PLUGINS" > /dev/null; then
-            echo "NEED_GO=1" >> "$GITHUB_ENV"
-          else
-            echo "NEED_GO=0" >> "$GITHUB_ENV"
-          fi
+          # Go toolchain is not installed in this workflow (it was only used by these plugins)
+          while read -r key; do
+            error "plugin '$key' needs the Go toolchain, which this workflow no longer installs"
+          done < <(jq -r 'to_entries[] | select(.key | IN("xray","v2ray","singbox","adguardhome")) | select(.value == "y") | .key' <<< "$PLUGINS")
 
           exit "$fail"
 
@@ -219,13 +229,6 @@ jobs:
         with:
           key: ${{ inputs.target }}-${{ inputs.toolchain }}
           max-size: 2G
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: env.NEED_GO == '1'
-        with:
-          go-version: '1.24.x'
-          check-latest: true
-          cache: false
 
       - name: Export Customization & Plugin Flags
         env:
@@ -279,7 +282,14 @@ jobs:
           }
 
           for key in $(env | grep '^PLUGIN_' | cut -d= -f1); do
-            set_config "CONFIG_FIRMWARE_INCLUDE_${key#PLUGIN_}" "${!key}"
+            name=${key#PLUGIN_}
+            # kernel/filesystem switches are CONFIG_FIRMWARE_ENABLE_*, the rest CONFIG_FIRMWARE_INCLUDE_*
+            if grep -qi "^CONFIG_FIRMWARE_ENABLE_${name}=" "$CONFIGFILE"; then
+              name="ENABLE_${name}"
+            else
+              name="INCLUDE_${name}"
+            fi
+            set_config "CONFIG_FIRMWARE_${name}" "${!key}"
           done
 
           if [ "$CPUFREQ" = "true" ]; then
@@ -290,6 +300,20 @@ jobs:
 
           echo "--- effective template diff ---"
           git --no-pager diff -- "$CONFIGFILE"
+
+      - name: Enable SmartDNS Ad Blocking by Default
+        if: inputs.smartdns_adblock
+        run: |
+          set -o pipefail
+          if ! grep -qx 'CONFIG_FIRMWARE_INCLUDE_SMARTDNS=y' "$CONFIGFILE"; then
+            echo "::error::smartdns is not enabled in plugins, refusing to turn on its ad blocking"
+            exit 1
+          fi
+          defaults=trunk/user/shared/src/defaults.c
+          sed -i 's/{ "sdns_enable", "0" }/{ "sdns_enable", "1" }/; s/{ "sdns_adblock", "0" }/{ "sdns_adblock", "1" }/' "$defaults"
+          grep -Fq '{ "sdns_enable", "1" }' "$defaults" || { echo "::error::sdns_enable default was not patched"; exit 1; }
+          grep -Fq '{ "sdns_adblock", "1" }' "$defaults" || { echo "::error::sdns_adblock default was not patched"; exit 1; }
+          echo "SmartDNS will boot enabled with ad blocking (built-in list: $(sed -n 's/.*{ "sdns_adblock_url", "\([^"]*\)".*/\1/p' "$defaults"))"
 
       - name: Apply Nano Optimization
         if: ${{ inputs.nanoversion }}
@@ -309,6 +333,10 @@ jobs:
           done
 
       - name: Build Firmware
+        env:
+          # Ubuntu 26.04 (ubuntu-latest since Nov 2026) ships CMake 4.x, which rejects
+          # lzo-2.10's cmake_minimum_required(2.8); 24.04 pinned CMake 3.31.6 for this reason.
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
         run: |
           make ${{ inputs.target }} TOOLCHAIN=${{ inputs.toolchain }}
           mkdir -p trunk/output
@@ -338,6 +366,8 @@ jobs:
           path: |
             trunk/images/*.log
             trunk/.config
+          # upload-artifact skips dotfiles unless this is enabled, so .config was never uploaded
+          include-hidden-files: true
           if-no-files-found: warn
 
       - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
