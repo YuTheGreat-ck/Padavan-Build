@@ -88,7 +88,7 @@ on:
         description: 'Plugin JSON, e.g. {"adbyby":"y","shadowsocks":"n","xray":"n"}'
         required: true
         type: string
-        default: '{"adbyby":"n","shadowsocks":"n","v2ray":"n","xray":"n","trojan":"n","ssobfs":"n","smartdns":"y","vlmcsd":"n","ttyd":"n","iperf3":"n","msd_lite":"n","eap_peap":"n","ipset":"n","ipv6":"y","wireguard":"n","zerotier":"n","aria":"n","aria_web_control":"n","transmission":"n","smbd":"n","minidlna":"n","frpc":"n","frps":"n","mentohust":"n","minieap":"n","redsocks":"n","sqm":"n","aliddns":"n","ddnsto":"n","aldriver":"n","adguardhome":"n","naiveproxy":"n","openvpn":"n","xupnpd":"n","firefly":"n","dump1090":"n","rtl_sdr":"n","mtr":"n","socat":"n","htop":"n","nano":"n"}'
+        default: '{"adbyby":"n","shadowsocks":"n","v2ray":"n","xray":"n","trojan":"n","ssobfs":"n","smartdns":"n","vlmcsd":"n","ttyd":"n","iperf3":"n","msd_lite":"n","eap_peap":"n","ipset":"n","ipv6":"y","wireguard":"n","zerotier":"n","aria":"n","aria_web_control":"n","transmission":"n","smbd":"n","minidlna":"n","frpc":"n","frps":"n","mentohust":"n","minieap":"n","redsocks":"n","sqm":"n","aliddns":"n","ddnsto":"n","aldriver":"n","adguardhome":"n","naiveproxy":"n","openvpn":"n","xupnpd":"n","firefly":"n","dump1090":"n","rtl_sdr":"n","mtr":"n","socat":"n","htop":"n","nano":"n"}'
       customization:
         description: 'Customization JSON'
         required: true
